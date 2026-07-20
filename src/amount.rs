@@ -16,13 +16,19 @@ pub fn parse_amount(input: &str, decimals: u32) -> Result<u128> {
     let mut parts = s.splitn(2, '.');
     let int_part = parts.next().unwrap_or("");
     let frac_part = parts.next().unwrap_or("");
-    if !int_part.chars().all(|c| c.is_ascii_digit()) || !frac_part.chars().all(|c| c.is_ascii_digit()) {
+    if !int_part.chars().all(|c| c.is_ascii_digit())
+        || !frac_part.chars().all(|c| c.is_ascii_digit())
+    {
         bail!("invalid amount: {input}");
     }
     if frac_part.len() as u32 > decimals {
         bail!("too many decimal places (max {decimals})");
     }
-    let int_val: u128 = if int_part.is_empty() { 0 } else { int_part.parse()? };
+    let int_val: u128 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse()?
+    };
     let mut frac = frac_part.to_string();
     while (frac.len() as u32) < decimals {
         frac.push('0');
@@ -55,13 +61,18 @@ pub fn format_amount(raw: u128, decimals: u32) -> String {
 }
 
 /// Rescale base units between decimal systems (rounds down when shrinking).
-pub fn rescale(raw: u128, from_decimals: u32, to_decimals: u32) -> u128 {
+/// Returns `None` instead of silently saturating when expansion overflows.
+pub fn rescale(raw: u128, from_decimals: u32, to_decimals: u32) -> Option<u128> {
     if from_decimals == to_decimals {
-        raw
+        Some(raw)
     } else if from_decimals > to_decimals {
-        raw / 10u128.pow(from_decimals - to_decimals)
+        10u128
+            .checked_pow(from_decimals - to_decimals)
+            .map(|scale| raw / scale)
     } else {
-        raw.saturating_mul(10u128.pow(to_decimals - from_decimals))
+        10u128
+            .checked_pow(to_decimals - from_decimals)
+            .and_then(|scale| raw.checked_mul(scale))
     }
 }
 
@@ -69,13 +80,7 @@ pub fn rescale(raw: u128, from_decimals: u32, to_decimals: u32) -> u128 {
 pub fn raw_from_json(v: &serde_json::Value) -> Option<u128> {
     match v {
         serde_json::Value::String(s) => s.trim().parse().ok(),
-        serde_json::Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                Some(u as u128)
-            } else {
-                n.as_f64().map(|f| f as u128)
-            }
-        }
+        serde_json::Value::Number(n) => n.as_u64().map(u128::from),
         _ => None,
     }
 }
@@ -97,7 +102,21 @@ mod tests {
 
     #[test]
     fn rescaling() {
-        assert_eq!(rescale(1_000_000_000_000_000_000, 18, 8), 100_000_000);
-        assert_eq!(rescale(100_000_000, 8, 18), 1_000_000_000_000_000_000);
+        assert_eq!(rescale(1_000_000_000_000_000_000, 18, 8), Some(100_000_000));
+        assert_eq!(rescale(100_000_000, 8, 18), Some(1_000_000_000_000_000_000));
+        assert_eq!(rescale(u128::MAX, 8, 18), None);
+    }
+
+    #[test]
+    fn json_raw_values_reject_floats_and_signed_numbers() {
+        assert_eq!(raw_from_json(&serde_json::json!(42)), Some(42));
+        assert_eq!(
+            raw_from_json(&serde_json::json!(
+                "340282366920938463463374607431768211455"
+            )),
+            Some(u128::MAX)
+        );
+        assert_eq!(raw_from_json(&serde_json::json!(1.5)), None);
+        assert_eq!(raw_from_json(&serde_json::json!(-1)), None);
     }
 }

@@ -33,13 +33,25 @@ cargo build --release
 install -m 755 target/release/asi-bridge ~/.local/bin/
 ```
 
-Requires only Rust (edition 2021); TLS is rustls, no system OpenSSL needed.
+Requires Rust 1.91 or newer. TLS uses rustls, so no system OpenSSL package is
+needed.
+
+Tagged releases publish checksummed Linux archives for x86-64 and ARM64. For
+example:
+
+```bash
+sha256sum -c asi-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf asi-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+install -m 755 asi-bridge ~/.local/bin/
+```
 
 ## Quick start
 
 ```bash
 asi-bridge chains        # supported chains + the config in effect
 asi-bridge status        # oracle pipeline counters
+asi-bridge doctor        # API + configured sending-route readiness
+asi-bridge doctor --json # machine-readable readiness report
 asi-bridge               # open the TUI
 
 # to send, configure a key first (see Configuration), then:
@@ -56,13 +68,13 @@ every 5 s. Livemap is intentionally not ported.
 | **1 Bridge** | Bridge | chain list with `SRC`/`DST` markers, amount + recipient inputs, balance/liquidity readout, submit, live progress log |
 | **2 Pipeline** | Pipeline | Detected / Finalized / Verified / Relayed columns, Failed section |
 | **3 Explorer** | Explorer | sortable, filterable table of all transfers with detail popup |
-| **4 Config** | — | edit effective `config.env` values, mask/reveal signing keys, and save with `s` |
+| **4 Config** | — | inspect each value's source, edit file-backed values, mask/reveal signing keys, and save with `s` |
 
 **Keys**
 
-- Global: `1`/`2`/`3`/`4` or `Tab` switch view · `r` refresh now · `q` quit
+- Global: `1`/`2`/`3`/`4` or `Tab` switch view · `r` refresh now · `m` load the next API page · `q` quit
 - Bridge: `↑`/`↓` field · `←`/`→` pick chain (on the chain fields) ·
-  `space` swap SRC/DST · `Enter` next field / submit
+  `space` swap SRC/DST · `Enter` next field / review · `y` confirm submission
 - Pipeline: `←`/`→` column · `↑`/`↓` card · `Enter` details
 - Explorer: `↑`/`↓`/`PgUp`/`PgDn` rows · `Enter` details · `/` search ·
   `f` cycle status filter · `s` cycle sort field · `o` flip sort order
@@ -72,6 +84,12 @@ every 5 s. Livemap is intentionally not ported.
 The recipient auto-fills from `ASI_BRIDGE_RECIPIENT` when configured. When it
 is unset, the app uses your own address on EVM or ASI destinations when it can
 be derived from a configured signing key.
+
+The TUI never submits directly from the form: it validates the amount and
+destination-specific recipient checksum, then displays a final amount/route/
+recipient confirmation. While submission is active, `q` is ignored. Pressing
+Ctrl-C twice can force the UI to close, but cannot cancel a transaction already
+sent to a chain.
 
 ## CLI
 
@@ -91,6 +109,10 @@ asi-bridge liquidity                  # totalLocked per chain = max bridgeable i
 
 # bridge (asks for confirmation unless -y)
 asi-bridge bridge -f asi -t sepolia -a 666 -r 0x2C78… --watch
+
+# explicit emergency override if a queryable destination-liquidity read fails
+asi-bridge bridge -f sepolia -t asi -a 1 -r 1111… \
+  --allow-unchecked-liquidity
 ```
 
 Example output:
@@ -108,10 +130,10 @@ lock→relayed: 40s
 
 ## Configuration
 
-Settings are read from **environment variables**, falling back to
+Settings are read from **environment variables**, then
 **`~/.config/asi-bridge/config.env`** (or
-`$XDG_CONFIG_HOME/asi-bridge/config.env`). Copy the example and keep it
-private:
+`$XDG_CONFIG_HOME/asi-bridge/config.env`), then the small set of compiled
+defaults. Copy the example and keep it private:
 
 ```bash
 mkdir -p ~/.config/asi-bridge
@@ -120,8 +142,10 @@ chmod 600 ~/.config/asi-bridge/config.env
 ```
 
 The file uses `KEY=VALUE` lines (`#` comments; an optional `export ` prefix
-is allowed so the same file can be `source`d from a shell). `asi-bridge
-chains` shows whether the file was found and which keys are set.
+is allowed so the same file can be `source`d from a shell). The Config tab
+labels values as `env`, `file`, `default`, or `unset`; environment-owned
+values are read-only there. Saving is atomic, writes mode `0600` on Unix, and
+reloads the active API/routes without restarting the TUI.
 
 ### Signing keys (only needed to send — tracking works without them)
 
@@ -133,18 +157,24 @@ chains` shows whether the file was found and which keys are set.
 
 ### Endpoints & contracts
 
-Defaults target the live testnet deployment (verified against what the
-oracle actually watches — note the webapp's `.env` is partly stale):
+Only the read-only API URL and ASI shard have compiled defaults. Signing-route
+endpoints and contract identifiers are intentionally explicit so a redeploy
+cannot leave the binary silently pointing at stale contracts.
 
-| Variable | Default |
+| Variables | Requirement |
 |---|---|
-| `ASI_BRIDGE_API_URL` | `http://3.238.228.209:3001` |
-| `ASI_VALIDATOR_URL` / `ASI_OBSERVER_URL` | `http://202.181.159.96:40413` / `…:40453` |
-| `ASI_BRIDGE_URI` | `rho:id:rwmk8ohdbenaqayumpusyqycb6sqgepuyxk7kq4doirdhyoq6mtzyc` |
-| `ASI_SHARD_ID` | `root` |
-| `SEPOLIA_RPC_URL` / `SEPOLIA_BRIDGE_ADDRESS` / `SEPOLIA_TOKEN_ADDRESS` | drpc / `0x8F8dC06F…B27E5` / `0x405d7392…7e512` |
-| `BASE_SEPOLIA_RPC_URL` / `BASE_SEPOLIA_BRIDGE_ADDRESS` / `BASE_SEPOLIA_TOKEN_ADDRESS` | base.org / `0x1Fe39Cc2…56945` / `0x26495582…Bb37A` |
-| `FETCHHUB_DORADO_BRIDGE_ADDRESS` / `CARDANO_PREPROD_BRIDGE_ADDRESS` | display only |
+| `ASI_BRIDGE_API_URL` | Optional; defaults to the public read-only API |
+| `ASI_SHARD_ID` | Optional; defaults to `root` |
+| `ASI_VALIDATOR_URL`, `ASI_OBSERVER_URL`, `ASI_BRIDGE_URI` | All required to send from ASI or query ASI liquidity |
+| `SEPOLIA_RPC_URL`, `SEPOLIA_BRIDGE_ADDRESS`, `SEPOLIA_TOKEN_ADDRESS` | All required for Sepolia reads/sends |
+| `BASE_SEPOLIA_RPC_URL`, `BASE_SEPOLIA_BRIDGE_ADDRESS`, `BASE_SEPOLIA_TOKEN_ADDRESS` | All required for Base Sepolia reads/sends |
+| `FETCHHUB_DORADO_BRIDGE_ADDRESS`, `CARDANO_PREPROD_BRIDGE_ADDRESS` | Optional display/config parity; this client does not send from those chains |
+
+Copy the active values from the same deployment configuration used by the
+oracle/watchers, then run `asi-bridge doctor`. For EVM routes, doctor verifies
+the RPC chain ID, bytecode at both addresses, `bridge.token()`, and token
+decimals. For ASI, it validates the registry URI, signer, finalized-block API,
+and contract liquidity read. It never submits a transaction.
 
 ## How a transfer works
 
@@ -162,9 +192,18 @@ oracle actually watches — note the webapp's `.env` is partly stale):
    Completion = the row moves to `/api/v1/relayed`.
 
 Amounts use the bridge's shared **8-decimal** precision (max 8 dp input);
-EVM locks rescale to 18 decimals with no dust. Before locking, the client
-checks your balance and warns if the amount exceeds the destination's
-`totalLocked` liquidity (the unlockable pool).
+EVM locks rescale to 18 decimals with checked integer arithmetic. Before
+locking, the client checks your balance and destination `totalLocked`
+liquidity (the unlockable pool). A failed liquidity read on a queryable EVM or
+ASI destination blocks submission unless the CLI's explicit
+`--allow-unchecked-liquidity` override is supplied; the TUI remains fail-closed.
+
+EVM submission estimates gas through the provider and only reports success
+after a successful receipt containing the exact expected `Locked` event.
+ASI submission only reports success after the finalized deploy result is a
+contract success map whose amount, destination, and nonce match the request.
+An ASI deploy that was submitted but could not be confirmed is reported as
+indeterminate, with instructions to verify it before retrying.
 
 Sending **from** FetchHub Dorado or Cardano Preprod needs a browser wallet
 (Keplr / CIP-30) — use the webapp for those; this client still tracks them
@@ -188,7 +227,14 @@ src/
 
 The ASI deploy signer is verified **byte-for-byte** against the webapp's JS
 implementation (elliptic/blakejs) — see the `matches_webapp_signing` test.
-Run tests with `cargo test`.
+Local validation:
+
+```bash
+cargo fmt --all --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --release
+```
 
 ## Troubleshooting
 
@@ -200,6 +246,9 @@ Run tests with `cargo test`.
 - **ASI reads return empty** — the ASI devnet resets occasionally; make
   sure `ASI_BRIDGE_URI` matches the currently deployed bridge (old API rows
   may reference a stale URI).
+- **`doctor` reports a route as skipped** — set every endpoint/contract
+  variable for that route plus its signing key. Read-only tracking still works
+  with only the API URL.
 - **`lock` reverts with no allowance error text** — the token uses custom
   errors; re-run, the client pre-checks balance/allowance and prints the
   reason.

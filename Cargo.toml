@@ -2,7 +2,11 @@
 name = "asi-bridge-tui"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.91"
 description = "CLI + ratatui TUI client for the ASI cross-chain bridge"
+license = "Apache-2.0"
+repository = "https://github.com/a-k-l-sdao/asi-bridge-tui"
+readme = "README.md"
 
 [[bin]]
 name = "asi-bridge"
@@ -12,10 +16,10 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-alloy = { version = "1", features = ["full"] }
+alloy = "1"
 ratatui = "0.29"
 crossterm = "0.28"
 k256 = { version = "0.13", features = ["ecdsa"] }
@@ -24,6 +28,9 @@ sha3 = "0.10"
 bs58 = "0.5"
 hex = "0.4"
 chrono = "0.4"
+bech32 = "0.11"
+tempfile = "3"
+zeroize = "1"
 
 [profile.release]
 strip = true

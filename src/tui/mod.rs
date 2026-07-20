@@ -3,18 +3,20 @@
 
 mod ui;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use tokio::sync::mpsc;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::amount::format_amount;
 use crate::api::{ApiClient, BridgeMessage, BridgeStatus};
 use crate::asi::AsiKey;
 use crate::bridge_op::{self, LockOutcome};
-use crate::config::{ChainKind, Config, SHARED_DECIMALS};
+use crate::config::{ChainKind, Config, SettingSource, SHARED_DECIMALS};
 use crate::evm;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -60,29 +62,124 @@ pub struct ConfigItem {
     pub label: &'static str,
     pub value: String,
     pub secret: bool,
+    pub source: SettingSource,
+    pub dirty: bool,
+}
+
+impl Drop for ConfigItem {
+    fn drop(&mut self) {
+        if self.secret {
+            self.value.zeroize();
+        }
+    }
 }
 
 fn config_items(cfg: &Config) -> Vec<ConfigItem> {
     let chain_value = |chain: &str, field: fn(&crate::config::Chain) -> &Option<String>| {
-        cfg.chain(chain).and_then(|c| field(c).clone()).unwrap_or_default()
+        cfg.chain(chain)
+            .and_then(|c| field(c).clone())
+            .unwrap_or_default()
+    };
+    let item = |key, label, value, secret| ConfigItem {
+        key,
+        label,
+        value,
+        secret,
+        source: cfg.source(key),
+        dirty: false,
     };
     vec![
-        ConfigItem { key: "ASI_BRIDGE_RECIPIENT", label: "Receiving address", value: cfg.recipient.clone().unwrap_or_default(), secret: false },
-        ConfigItem { key: "ASI_BRIDGE_EVM_KEY", label: "EVM signing key", value: cfg.evm_key().unwrap_or_default(), secret: true },
-        ConfigItem { key: "ASI_BRIDGE_ASI_KEY", label: "ASI signing key", value: cfg.asi_key().unwrap_or_default(), secret: true },
-        ConfigItem { key: "ASI_BRIDGE_API_URL", label: "Bridge API", value: cfg.api_url.clone(), secret: false },
-        ConfigItem { key: "ASI_VALIDATOR_URL", label: "ASI validator", value: cfg.asi_validator_url.clone(), secret: false },
-        ConfigItem { key: "ASI_OBSERVER_URL", label: "ASI observer", value: cfg.asi_observer_url.clone(), secret: false },
-        ConfigItem { key: "ASI_BRIDGE_URI", label: "ASI bridge URI", value: cfg.asi_bridge_uri.clone(), secret: false },
-        ConfigItem { key: "ASI_SHARD_ID", label: "ASI shard", value: cfg.asi_shard_id.clone(), secret: false },
-        ConfigItem { key: "SEPOLIA_RPC_URL", label: "Sepolia RPC", value: chain_value("sepolia", |c| &c.rpc_url), secret: false },
-        ConfigItem { key: "SEPOLIA_BRIDGE_ADDRESS", label: "Sepolia bridge", value: chain_value("sepolia", |c| &c.bridge_address), secret: false },
-        ConfigItem { key: "SEPOLIA_TOKEN_ADDRESS", label: "Sepolia token", value: chain_value("sepolia", |c| &c.token_address), secret: false },
-        ConfigItem { key: "BASE_SEPOLIA_RPC_URL", label: "Base RPC", value: chain_value("baseSepolia", |c| &c.rpc_url), secret: false },
-        ConfigItem { key: "BASE_SEPOLIA_BRIDGE_ADDRESS", label: "Base bridge", value: chain_value("baseSepolia", |c| &c.bridge_address), secret: false },
-        ConfigItem { key: "BASE_SEPOLIA_TOKEN_ADDRESS", label: "Base token", value: chain_value("baseSepolia", |c| &c.token_address), secret: false },
-        ConfigItem { key: "FETCHHUB_DORADO_BRIDGE_ADDRESS", label: "FetchHub bridge", value: chain_value("fetchhubDorado", |c| &c.bridge_address), secret: false },
-        ConfigItem { key: "CARDANO_PREPROD_BRIDGE_ADDRESS", label: "Cardano bridge", value: chain_value("cardanoPreprod", |c| &c.bridge_address), secret: false },
+        item(
+            "ASI_BRIDGE_RECIPIENT",
+            "Receiving address",
+            cfg.recipient.clone().unwrap_or_default(),
+            false,
+        ),
+        item(
+            "ASI_BRIDGE_EVM_KEY",
+            "EVM signing key",
+            cfg.evm_key().unwrap_or_default().to_string(),
+            true,
+        ),
+        item(
+            "ASI_BRIDGE_ASI_KEY",
+            "ASI signing key",
+            cfg.asi_key().unwrap_or_default().to_string(),
+            true,
+        ),
+        item(
+            "ASI_BRIDGE_API_URL",
+            "Bridge API",
+            cfg.api_url.clone(),
+            false,
+        ),
+        item(
+            "ASI_VALIDATOR_URL",
+            "ASI validator",
+            cfg.asi_validator_url.clone().unwrap_or_default(),
+            false,
+        ),
+        item(
+            "ASI_OBSERVER_URL",
+            "ASI observer",
+            cfg.asi_observer_url.clone().unwrap_or_default(),
+            false,
+        ),
+        item(
+            "ASI_BRIDGE_URI",
+            "ASI bridge URI",
+            cfg.asi_bridge_uri.clone().unwrap_or_default(),
+            false,
+        ),
+        item("ASI_SHARD_ID", "ASI shard", cfg.asi_shard_id.clone(), false),
+        item(
+            "SEPOLIA_RPC_URL",
+            "Sepolia RPC",
+            chain_value("sepolia", |c| &c.rpc_url),
+            false,
+        ),
+        item(
+            "SEPOLIA_BRIDGE_ADDRESS",
+            "Sepolia bridge",
+            chain_value("sepolia", |c| &c.bridge_address),
+            false,
+        ),
+        item(
+            "SEPOLIA_TOKEN_ADDRESS",
+            "Sepolia token",
+            chain_value("sepolia", |c| &c.token_address),
+            false,
+        ),
+        item(
+            "BASE_SEPOLIA_RPC_URL",
+            "Base RPC",
+            chain_value("baseSepolia", |c| &c.rpc_url),
+            false,
+        ),
+        item(
+            "BASE_SEPOLIA_BRIDGE_ADDRESS",
+            "Base bridge",
+            chain_value("baseSepolia", |c| &c.bridge_address),
+            false,
+        ),
+        item(
+            "BASE_SEPOLIA_TOKEN_ADDRESS",
+            "Base token",
+            chain_value("baseSepolia", |c| &c.token_address),
+            false,
+        ),
+        item(
+            "FETCHHUB_DORADO_BRIDGE_ADDRESS",
+            "FetchHub bridge",
+            chain_value("fetchhubDorado", |c| &c.bridge_address),
+            false,
+        ),
+        item(
+            "CARDANO_PREPROD_BRIDGE_ADDRESS",
+            "Cardano bridge",
+            chain_value("cardanoPreprod", |c| &c.bridge_address),
+            false,
+        ),
     ]
 }
 
@@ -130,10 +227,24 @@ pub const STATUS_FILTERS: &[&str] = &[
 
 pub enum AppEvent {
     Input(KeyEvent),
-    Data(Result<(Vec<BridgeMessage>, BridgeStatus), String>),
+    Data {
+        generation: u64,
+        result: Result<(Vec<BridgeMessage>, BridgeStatus), String>,
+    },
+    MoreData {
+        generation: u64,
+        page: u32,
+        result: Result<(Vec<BridgeMessage>, bool), String>,
+    },
     LockProgress(String),
     LockDone(Box<Result<LockOutcome, String>>),
-    ChainInfo { src_idx: usize, dst_idx: usize, src_balance: Option<String>, dest_liq: Option<String> },
+    ChainInfo {
+        generation: u64,
+        src_idx: usize,
+        dst_idx: usize,
+        src_balance: Result<String, String>,
+        dest_liq: Result<String, String>,
+    },
     Tick,
 }
 
@@ -147,6 +258,9 @@ pub struct App {
     pub status: BridgeStatus,
     pub api_error: Option<String>,
     pub last_refresh: Option<chrono::DateTime<chrono::Utc>>,
+    pub loaded_pages: u32,
+    pub loading_more: bool,
+    pub all_loaded: bool,
 
     // bridge form
     pub src_idx: usize,
@@ -155,6 +269,8 @@ pub struct App {
     pub recipient: String,
     pub field: BridgeField,
     pub submitting: bool,
+    pub confirming: bool,
+    pub force_quit_armed: bool,
     pub log: Vec<String>,
     pub tracking_hash: Option<String>,
     pub src_balance: Option<String>,
@@ -178,23 +294,29 @@ pub struct App {
     pub config_items: Vec<ConfigItem>,
     pub config_selected: usize,
     pub config_editing: bool,
-    pub config_edit_original: String,
+    pub config_edit_original: Zeroizing<String>,
     pub config_show_secrets: bool,
     pub config_message: Option<String>,
 
     events_tx: mpsc::UnboundedSender<AppEvent>,
     api: ApiClient,
     info_gen: u64,
+    refresh_gen: u64,
+    refresh_in_flight: bool,
 }
 
 impl App {
-    fn new(cfg: Config, events_tx: mpsc::UnboundedSender<AppEvent>) -> Self {
-        let api = ApiClient::new(&cfg.api_url);
+    fn new(cfg: Config, events_tx: mpsc::UnboundedSender<AppEvent>) -> Result<Self> {
+        let api = ApiClient::new(&cfg.api_url)?;
         let config_items = config_items(&cfg);
         // default route mirrors the webapp: ASI → first non-ASI dest
         let src_idx = 0;
-        let dst_idx = cfg.chains.iter().position(|c| c.key == "fetchhubDorado").unwrap_or(1);
-        App {
+        let dst_idx = cfg
+            .chains
+            .iter()
+            .position(|c| c.key == "fetchhubDorado")
+            .unwrap_or(1);
+        Ok(App {
             cfg,
             tab: Tab::Bridge,
             should_quit: false,
@@ -202,12 +324,17 @@ impl App {
             status: BridgeStatus::default(),
             api_error: None,
             last_refresh: None,
+            loaded_pages: 1,
+            loading_more: false,
+            all_loaded: false,
             src_idx,
             dst_idx,
             amount: String::new(),
             recipient: String::new(),
             field: BridgeField::SourceChain,
             submitting: false,
+            confirming: false,
+            force_quit_armed: false,
             log: Vec::new(),
             tracking_hash: None,
             src_balance: None,
@@ -224,13 +351,15 @@ impl App {
             config_items,
             config_selected: 0,
             config_editing: false,
-            config_edit_original: String::new(),
+            config_edit_original: Zeroizing::new(String::new()),
             config_show_secrets: false,
             config_message: None,
             events_tx,
             api,
             info_gen: 0,
-        }
+            refresh_gen: 0,
+            refresh_in_flight: false,
+        })
     }
 
     // ---- derived data ---------------------------------------------------
@@ -267,8 +396,16 @@ impl App {
                 m.display_src_tx().to_lowercase().contains(&needle)
                     || m.source_tx_hash.to_lowercase().contains(&needle)
                     || m.recipient().to_lowercase().contains(&needle)
-                    || self.cfg.chain_name(&m.source_chain).to_lowercase().contains(&needle)
-                    || self.cfg.chain_name(&m.destination_chain).to_lowercase().contains(&needle)
+                    || self
+                        .cfg
+                        .chain_name(&m.source_chain)
+                        .to_lowercase()
+                        .contains(&needle)
+                    || self
+                        .cfg
+                        .chain_name(&m.destination_chain)
+                        .to_lowercase()
+                        .contains(&needle)
                     || m.source_chain.contains(&needle)
                     || m.destination_chain.contains(&needle)
             })
@@ -276,7 +413,10 @@ impl App {
         rows.sort_by(|a, b| {
             let ord = match SORT_FIELDS[self.sort_field] {
                 "status" => a.effective_status().cmp(b.effective_status()),
-                "source" => self.cfg.chain_name(&a.source_chain).cmp(&self.cfg.chain_name(&b.source_chain)),
+                "source" => self
+                    .cfg
+                    .chain_name(&a.source_chain)
+                    .cmp(&self.cfg.chain_name(&b.source_chain)),
                 "dest" => self
                     .cfg
                     .chain_name(&a.destination_chain)
@@ -295,7 +435,9 @@ impl App {
 
     pub fn can_submit(&self) -> bool {
         !self.submitting
+            && !self.confirming
             && self.cfg.chains[self.src_idx].can_send
+            && bridge_op::validate_source_config(&self.cfg, &self.cfg.chains[self.src_idx]).is_ok()
             && self.src_idx != self.dst_idx
             && !self.amount.trim().is_empty()
             && !self.recipient.trim().is_empty()
@@ -311,7 +453,13 @@ impl App {
 
     // ---- async side effects ---------------------------------------------
 
-    fn spawn_refresh(&self) {
+    fn spawn_refresh(&mut self) {
+        if self.refresh_in_flight || self.loading_more {
+            return;
+        }
+        self.refresh_in_flight = true;
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        let generation = self.refresh_gen;
         let api = self.api.clone();
         let tx = self.events_tx.clone();
         tokio::spawn(async move {
@@ -321,12 +469,39 @@ impl App {
             }
             .await
             .map_err(|e| e.to_string());
-            let _ = tx.send(AppEvent::Data(res));
+            let _ = tx.send(AppEvent::Data {
+                generation,
+                result: res,
+            });
+        });
+    }
+
+    fn spawn_load_more(&mut self) {
+        if self.refresh_in_flight || self.loading_more || self.all_loaded {
+            return;
+        }
+        self.loading_more = true;
+        let generation = self.refresh_gen;
+        let page = self.loaded_pages;
+        let api = self.api.clone();
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let result = api
+                .all_messages_page(PAGE_LIMIT, page.saturating_mul(PAGE_LIMIT))
+                .await
+                .map(|page| (page.items, page.has_more))
+                .map_err(|error| error.to_string());
+            let _ = tx.send(AppEvent::MoreData {
+                generation,
+                page,
+                result,
+            });
         });
     }
 
     fn spawn_chain_info(&mut self) {
         self.info_gen += 1;
+        let generation = self.info_gen;
         self.src_balance = None;
         self.dest_liq = None;
         let cfg = self.cfg.clone();
@@ -336,36 +511,51 @@ impl App {
             let src = &cfg.chains[src_idx];
             let dst = &cfg.chains[dst_idx];
             let src_balance = match src.kind {
-                ChainKind::Evm => match cfg.evm_key().and_then(|k| evm::signer_address(&k).ok()) {
-                    Some(addr) => evm::token_balance(src, addr)
-                        .await
-                        .ok()
-                        .map(|raw| crate::cli::shared_display(raw, src.decimals)),
-                    None => None,
-                },
-                ChainKind::Asi => match cfg.asi_key().and_then(|k| AsiKey::from_hex(&k).ok()) {
-                    Some(key) => {
-                        let client = crate::asi::AsiClient::new(
-                            &cfg.asi_validator_url,
-                            &cfg.asi_observer_url,
-                            &cfg.asi_shard_id,
-                        );
-                        client
-                            .balance(&key.rev_address)
+                ChainKind::Evm => match cfg.evm_key() {
+                    Some(key) => match evm::signer_address(key) {
+                        Ok(address) => evm::token_balance(src, address)
                             .await
-                            .ok()
-                            .map(|raw| crate::cli::shared_display(raw, src.decimals))
-                    }
-                    None => None,
+                            .and_then(|raw| crate::cli::shared_display(raw, src.decimals))
+                            .map_err(|error| format!("balance error: {error}")),
+                        Err(error) => Err(format!("invalid signing key: {error}")),
+                    },
+                    None => Err("signing key not configured".into()),
                 },
-                _ => None,
+                ChainKind::Asi => match cfg.asi_key() {
+                    Some(key_hex) => match (AsiKey::from_hex(key_hex), cfg.asi_runtime()) {
+                        (Ok(key), Ok((validator, observer, _))) => {
+                            match crate::asi::AsiClient::new(validator, observer, &cfg.asi_shard_id)
+                            {
+                                Ok(client) => client
+                                    .balance(&key.rev_address)
+                                    .await
+                                    .and_then(|raw| crate::cli::shared_display(raw, src.decimals))
+                                    .map_err(|error| format!("balance error: {error}")),
+                                Err(error) => Err(format!("ASI client error: {error}")),
+                            }
+                        }
+                        (Err(error), _) => Err(format!("invalid signing key: {error}")),
+                        (_, Err(error)) => Err(error.to_string()),
+                    },
+                    None => Err("signing key not configured".into()),
+                },
+                _ => Err("source balance is not supported".into()),
             };
             let dest_liq = bridge_op::dest_liquidity_shared(&cfg, dst)
                 .await
-                .ok()
-                .flatten()
-                .map(|v| format_amount(v, SHARED_DECIMALS));
-            let _ = tx.send(AppEvent::ChainInfo { src_idx, dst_idx, src_balance, dest_liq });
+                .and_then(|value| {
+                    value
+                        .map(|value| format_amount(value, SHARED_DECIMALS))
+                        .ok_or_else(|| anyhow::anyhow!("not queryable for this destination"))
+                })
+                .map_err(|error| error.to_string());
+            let _ = tx.send(AppEvent::ChainInfo {
+                generation,
+                src_idx,
+                dst_idx,
+                src_balance,
+                dest_liq,
+            });
         });
     }
 
@@ -378,18 +568,18 @@ impl App {
             ChainKind::Evm => self
                 .cfg
                 .evm_key()
-                .and_then(|k| evm::signer_address(&k).ok())
+                .and_then(|k| evm::signer_address(k).ok())
                 .map(|a| a.to_string()),
             ChainKind::Asi => self
                 .cfg
                 .asi_key()
-                .and_then(|k| AsiKey::from_hex(&k).ok())
+                .and_then(|k| AsiKey::from_hex(k).ok())
                 .map(|k| k.rev_address),
             _ => None,
         }
     }
 
-    fn submit(&mut self) {
+    fn request_submit(&mut self) {
         if !self.can_submit() {
             if self.src_idx == self.dst_idx {
                 self.push_log("source and destination must differ".into());
@@ -398,12 +588,24 @@ impl App {
                     "sending from {} needs a wallet extension — use the webapp",
                     self.cfg.chains[self.src_idx].label
                 ));
+            } else if let Err(error) =
+                bridge_op::validate_source_config(&self.cfg, &self.cfg.chains[self.src_idx])
+            {
+                self.push_log(format!("✘ {error}"));
+            } else if self.amount.trim().is_empty() {
+                self.push_log("amount is required".into());
+            } else if self.recipient.trim().is_empty() {
+                self.push_log("recipient is required".into());
             }
             return;
         }
         let src = self.cfg.chains[self.src_idx].clone();
         let dst = self.cfg.chains[self.dst_idx].clone();
         // preflight validation for immediate feedback
+        if let Err(e) = bridge_op::validate_source_config(&self.cfg, &src) {
+            self.push_log(format!("✘ {e}"));
+            return;
+        }
         if let Err(e) = bridge_op::validate_recipient(&dst, &self.recipient) {
             self.push_log(format!("✘ {e}"));
             return;
@@ -412,7 +614,18 @@ impl App {
             self.push_log(format!("✘ {e}"));
             return;
         }
+        self.confirming = true;
+    }
+
+    fn start_submit(&mut self) {
+        self.confirming = false;
+        if self.submitting {
+            return;
+        }
+        let src = self.cfg.chains[self.src_idx].clone();
+        let dst = self.cfg.chains[self.dst_idx].clone();
         self.submitting = true;
+        self.force_quit_armed = false;
         self.tracking_hash = None;
         self.push_log(format!(
             "bridging {} ASI  {} → {}  to {}",
@@ -433,9 +646,10 @@ impl App {
                     let _ = fwd.send(AppEvent::LockProgress(line));
                 }
             });
-            let res = bridge_op::submit_lock(&cfg, &src, &dst, &amount, &recipient, Some(ptx))
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let res =
+                bridge_op::submit_lock(&cfg, &src, &dst, &amount, &recipient, false, Some(ptx))
+                    .await
+                    .map_err(|e| format!("{e:#}"));
             let _ = fwd_task.await;
             let _ = tx.send(AppEvent::LockDone(Box::new(res)));
         });
@@ -446,23 +660,66 @@ impl App {
     fn handle_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Input(key) => self.handle_key(key),
-            AppEvent::Data(Ok((msgs, status))) => {
-                self.messages = msgs;
-                self.status = status;
-                self.api_error = None;
-                self.last_refresh = Some(chrono::Utc::now());
+            AppEvent::Data { generation, result } => {
+                if generation != self.refresh_gen {
+                    return;
+                }
+                self.refresh_in_flight = false;
+                match result {
+                    Ok((msgs, status)) => {
+                        if self.loaded_pages > 1 {
+                            self.messages =
+                                merge_messages(msgs, std::mem::take(&mut self.messages));
+                        } else {
+                            self.messages = msgs;
+                        }
+                        self.status = status;
+                        let expected = self
+                            .status
+                            .messages
+                            .total
+                            .saturating_add(self.status.relayed.total)
+                            .max(0) as usize;
+                        self.all_loaded = self.messages.len() >= expected;
+                        self.api_error = None;
+                        self.last_refresh = Some(chrono::Utc::now());
+                    }
+                    Err(error) => self.api_error = Some(error),
+                }
             }
-            AppEvent::Data(Err(e)) => {
-                self.api_error = Some(e);
+            AppEvent::MoreData {
+                generation,
+                page,
+                result,
+            } => {
+                if generation != self.refresh_gen || page != self.loaded_pages {
+                    return;
+                }
+                self.loading_more = false;
+                match result {
+                    Ok((messages, _)) if messages.is_empty() => self.all_loaded = true,
+                    Ok((messages, has_more)) => {
+                        let previous_len = self.messages.len();
+                        self.messages =
+                            merge_messages(std::mem::take(&mut self.messages), messages);
+                        self.loaded_pages = self.loaded_pages.saturating_add(1);
+                        self.all_loaded = !has_more || self.messages.len() == previous_len;
+                        self.api_error = None;
+                    }
+                    Err(error) => self.api_error = Some(format!("load more: {error}")),
+                }
             }
             AppEvent::LockProgress(line) => self.push_log(line),
             AppEvent::LockDone(res) => {
                 self.submitting = false;
+                self.force_quit_armed = false;
                 match *res {
                     Ok(outcome) => {
                         self.push_log(format!("✔ {}", outcome.summary));
                         if let Some(t) = &outcome.tracking_hash {
-                            self.push_log(format!("tracking key: {t} — watch it in Pipeline/Explorer"));
+                            self.push_log(format!(
+                                "tracking key: {t} — watch it in Pipeline/Explorer"
+                            ));
                         }
                         self.tracking_hash = outcome.tracking_hash;
                         self.spawn_refresh();
@@ -471,10 +728,17 @@ impl App {
                     Err(e) => self.push_log(format!("✘ {e}")),
                 }
             }
-            AppEvent::ChainInfo { src_idx, dst_idx, src_balance, dest_liq } => {
-                if src_idx == self.src_idx && dst_idx == self.dst_idx {
-                    self.src_balance = src_balance;
-                    self.dest_liq = dest_liq;
+            AppEvent::ChainInfo {
+                generation,
+                src_idx,
+                dst_idx,
+                src_balance,
+                dest_liq,
+            } => {
+                if generation == self.info_gen && src_idx == self.src_idx && dst_idx == self.dst_idx
+                {
+                    self.src_balance = Some(src_balance.unwrap_or_else(|error| error));
+                    self.dest_liq = Some(dest_liq.unwrap_or_else(|error| error));
                 }
             }
             AppEvent::Tick => {}
@@ -499,15 +763,38 @@ impl App {
             }
             return;
         }
+        if self.confirming {
+            match key.code {
+                KeyCode::Char('y') => self.start_submit(),
+                KeyCode::Char('n') | KeyCode::Esc => self.confirming = false,
+                _ => {}
+            }
+            return;
+        }
         // global
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+            if self.submitting && !self.force_quit_armed {
+                self.force_quit_armed = true;
+                self.push_log(
+                    "operation is still running; Ctrl-C again forces exit but cannot undo a submitted transaction"
+                        .into(),
+                );
+            } else {
+                self.should_quit = true;
+            }
             return;
         }
         if !self.editing_text() {
             match key.code {
                 KeyCode::Char('q') => {
-                    self.should_quit = true;
+                    if self.submitting {
+                        self.push_log(
+                            "operation is still running; wait for completion or press Ctrl-C twice to force exit"
+                                .into(),
+                        );
+                    } else {
+                        self.should_quit = true;
+                    }
                     return;
                 }
                 KeyCode::Char('1') => {
@@ -528,6 +815,10 @@ impl App {
                 }
                 KeyCode::Char('r') => {
                     self.spawn_refresh();
+                    return;
+                }
+                KeyCode::Char('m') => {
+                    self.spawn_load_more();
                     return;
                 }
                 _ => {}
@@ -583,7 +874,7 @@ impl App {
             KeyCode::Up => self.field = self.field.prev(),
             KeyCode::Down => self.field = self.field.next(),
             KeyCode::Enter => match self.field {
-                BridgeField::Submit => self.submit(),
+                BridgeField::Submit => self.request_submit(),
                 _ => self.field = self.field.next(),
             },
             KeyCode::Left | KeyCode::Right => {
@@ -721,10 +1012,15 @@ impl App {
         if self.config_editing {
             match key.code {
                 KeyCode::Esc => {
-                    self.config_items[self.config_selected].value = self.config_edit_original.clone();
+                    self.config_items[self.config_selected].value =
+                        self.config_edit_original.to_string();
                     self.config_editing = false;
                 }
-                KeyCode::Enter => self.config_editing = false,
+                KeyCode::Enter => {
+                    let item = &mut self.config_items[self.config_selected];
+                    item.dirty |= item.value != self.config_edit_original.as_str();
+                    self.config_editing = false;
+                }
                 KeyCode::Backspace => {
                     self.config_items[self.config_selected].value.pop();
                 }
@@ -742,7 +1038,15 @@ impl App {
                 self.config_selected = (self.config_selected + 1).min(self.config_items.len() - 1);
             }
             KeyCode::Enter => {
-                self.config_edit_original = self.config_items[self.config_selected].value.clone();
+                if self.config_items[self.config_selected].source == SettingSource::Environment {
+                    self.config_message = Some(
+                        "this value comes from the process environment and is read-only here"
+                            .into(),
+                    );
+                    return;
+                }
+                self.config_edit_original =
+                    Zeroizing::new(self.config_items[self.config_selected].value.clone());
                 self.config_editing = true;
                 self.config_message = None;
             }
@@ -753,33 +1057,98 @@ impl App {
     }
 
     fn save_config(&mut self) {
-        let values: Vec<(&str, &str)> = self
+        let owned_values: Vec<(&'static str, Zeroizing<String>)> = self
             .config_items
             .iter()
-            .map(|item| (item.key, item.value.as_str()))
+            .filter(|item| item.dirty && item.source != SettingSource::Environment)
+            .map(|item| (item.key, Zeroizing::new(item.value.clone())))
+            .collect();
+        if owned_values.is_empty() {
+            self.config_message = Some("no file-backed changes to save".into());
+            return;
+        }
+        let values: Vec<(&str, &str)> = owned_values
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
             .collect();
         match crate::config::save_config_values(&values) {
-            Ok(path) => {
-                let recipient = self
-                    .config_items
-                    .iter()
-                    .find(|item| item.key == "ASI_BRIDGE_RECIPIENT")
-                    .map(|item| item.value.trim().to_string())
-                    .unwrap_or_default();
-                self.cfg.recipient = (!recipient.is_empty()).then_some(recipient.clone());
-                if !recipient.is_empty() {
-                    self.recipient = recipient;
+            Ok(path) => match Config::load() {
+                Ok(config) => {
+                    let api = match ApiClient::new(&config.api_url) {
+                        Ok(api) => api,
+                        Err(error) => {
+                            self.config_message = Some(format!(
+                                "saved {}, but the API URL is invalid: {error:#}",
+                                path.display()
+                            ));
+                            return;
+                        }
+                    };
+                    self.refresh_gen = self.refresh_gen.wrapping_add(1);
+                    self.refresh_in_flight = false;
+                    self.loading_more = false;
+                    self.loaded_pages = 1;
+                    self.all_loaded = false;
+                    self.messages.clear();
+                    self.api = api;
+                    self.cfg = config;
+                    self.config_items = config_items(&self.cfg);
+                    self.config_selected = self
+                        .config_selected
+                        .min(self.config_items.len().saturating_sub(1));
+                    if let Some(recipient) = self.default_recipient() {
+                        self.recipient = recipient;
+                    }
+                    self.config_message = Some(format!(
+                        "saved {} and reloaded active configuration",
+                        path.display()
+                    ));
+                    self.spawn_refresh();
+                    self.spawn_chain_info();
                 }
-                self.config_message = Some(format!("saved {} — restart to apply endpoint/key changes", path.display()));
-            }
+                Err(error) => {
+                    self.config_message = Some(format!(
+                        "saved {}, but reload failed: {error:#}",
+                        path.display()
+                    ));
+                }
+            },
             Err(error) => self.config_message = Some(format!("save failed: {error:#}")),
         }
     }
 }
 
+fn merge_messages(
+    primary: Vec<BridgeMessage>,
+    secondary: Vec<BridgeMessage>,
+) -> Vec<BridgeMessage> {
+    let mut messages: HashMap<String, BridgeMessage> = HashMap::new();
+    for message in primary.into_iter().chain(secondary) {
+        let key = if message.source_tx_hash.is_empty() {
+            format!(
+                "empty:{}:{}:{}",
+                message.relayed,
+                message.id,
+                message.created_at.as_deref().unwrap_or_default()
+            )
+        } else {
+            message.source_tx_hash.clone()
+        };
+        match messages.get(&key) {
+            Some(existing) if !message.relayed || existing.relayed => {}
+            _ => {
+                messages.insert(key, message);
+            }
+        }
+    }
+    let mut messages: Vec<_> = messages.into_values().collect();
+    messages.sort_by_key(|message| std::cmp::Reverse(message.timestamp()));
+    messages
+}
+
 pub async fn run(cfg: Config) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
-    let mut app = App::new(cfg, tx.clone());
+    let mut app = App::new(cfg, tx.clone())?;
     if let Some(r) = app.default_recipient() {
         app.recipient = r;
     }
@@ -840,4 +1209,79 @@ pub async fn run(cfg: Config) -> Result<()> {
     .await;
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        App::new(Config::test_config(), events_tx).unwrap()
+    }
+
+    fn message(hash_character: char, relayed: bool) -> BridgeMessage {
+        let mut message: BridgeMessage = serde_json::from_value(serde_json::json!({
+            "source_tx_hash": format!("0x{}", hash_character.to_string().repeat(64)),
+            "source_chain": "0",
+            "destination_chain": "11155111",
+            "status": "verified"
+        }))
+        .unwrap();
+        message.relayed = relayed;
+        message
+    }
+
+    #[test]
+    fn submit_request_stops_at_confirmation_without_side_effects() {
+        let mut app = app();
+        app.amount = "1.25".into();
+        app.recipient = "0x2C782Ff848163Bfc11127Dd2C731fC5e2Bc04d79".into();
+        app.request_submit();
+        assert!(app.confirming);
+        assert!(!app.submitting);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(!app.confirming);
+        assert!(!app.submitting);
+    }
+
+    #[test]
+    fn quitting_during_submission_requires_explicit_force() {
+        let mut app = app();
+        app.submitting = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.should_quit);
+
+        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(interrupt);
+        assert!(app.force_quit_armed);
+        assert!(!app.should_quit);
+        app.handle_key(interrupt);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn stale_refresh_cannot_replace_current_state() {
+        let mut app = app();
+        app.refresh_gen = 2;
+        app.refresh_in_flight = true;
+        app.messages = vec![message('a', false)];
+        app.handle_event(AppEvent::Data {
+            generation: 1,
+            result: Ok((vec![message('b', false)], BridgeStatus::default())),
+        });
+        assert!(app.refresh_in_flight);
+        assert!(app.messages[0].source_tx_hash.contains(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn paging_merge_prefers_relayed_rows() {
+        let inflight = message('a', false);
+        let mut relayed = message('a', true);
+        relayed.relay_tx_hash = Some(format!("0x{}", "b".repeat(64)));
+        let merged = merge_messages(vec![inflight], vec![relayed]);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].relayed);
+    }
 }

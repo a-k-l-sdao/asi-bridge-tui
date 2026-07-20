@@ -6,7 +6,7 @@
 //!   GET /api/v1/messages/:txHash   (404 right after a lock is normal)
 //!   GET /api/v1/relayed?source_chain&destination_chain&limit&offset
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -79,7 +79,7 @@ impl BridgeMessage {
             .chain_by_route(&self.source_chain)
             .map(|c| c.decimals)
             .unwrap_or(SHARED_DECIMALS);
-        Some(rescale(raw, dec, SHARED_DECIMALS))
+        rescale(raw, dec, SHARED_DECIMALS)
     }
 
     pub fn amount_display(&self, cfg: &Config) -> String {
@@ -176,9 +176,11 @@ struct Envelope<T> {
     success: bool,
     data: Option<T>,
     error: Option<ApiError>,
+    #[serde(default)]
+    meta: Option<PaginationMeta>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ApiError {
     #[serde(default)]
     code: String,
@@ -186,102 +188,264 @@ struct ApiError {
     message: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PaginationMeta {
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessagePage {
+    pub items: Vec<BridgeMessage>,
+    pub meta: PaginationMeta,
+}
+
+impl MessagePage {
+    pub fn has_more(&self, requested_limit: u32, requested_offset: u32) -> bool {
+        let limit = self.meta.limit.unwrap_or(requested_limit).max(1);
+        let offset = self.meta.offset.unwrap_or(requested_offset);
+        self.meta
+            .total
+            .map(|total| offset as u64 + (self.items.len() as u64) < total)
+            .unwrap_or(self.items.len() >= limit as usize)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CombinedMessagePage {
+    pub items: Vec<BridgeMessage>,
+    pub has_more: bool,
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
-    base: String,
+    base: reqwest::Url,
     http: reqwest::Client,
 }
 
 impl ApiClient {
-    pub fn new(base_url: &str) -> Self {
-        ApiClient {
-            base: base_url.trim_end_matches('/').to_string(),
+    pub fn new(base_url: &str) -> Result<Self> {
+        let mut base = reqwest::Url::parse(base_url.trim())
+            .with_context(|| format!("invalid bridge API URL: {base_url}"))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            bail!("bridge API URL must use http or https");
+        }
+        base.set_query(None);
+        base.set_fragment(None);
+        if !base.path().ends_with('/') {
+            let path = format!("{}/", base.path());
+            base.set_path(&path);
+        }
+        Ok(ApiClient {
+            base,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
-                .expect("reqwest client"),
+                .context("building bridge API HTTP client")?,
+        })
+    }
+
+    fn endpoint(&self, path: &str, query: &[(&str, String)]) -> Result<reqwest::Url> {
+        let mut url = self
+            .base
+            .join(path.trim_start_matches('/'))
+            .with_context(|| format!("building bridge API path {path}"))?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
         }
+        Ok(url)
+    }
+
+    async fn get_envelope<T: serde::de::DeserializeOwned>(
+        &self,
+        url: reqwest::Url,
+    ) -> Result<Envelope<T>> {
+        let resp = self
+            .http
+            .get(url.clone())
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .with_context(|| format!("reading response from {url} (HTTP {status})"))?;
+        let env: Envelope<T> = serde_json::from_slice(&body)
+            .with_context(|| format!("decoding response from {url} (HTTP {status})"))?;
+        if !status.is_success() || !env.success {
+            let e = env.error.as_ref().cloned().unwrap_or(ApiError {
+                code: status.to_string(),
+                message: String::new(),
+            });
+            bail!("API error {}: {}", e.code, e.message);
+        }
+        Ok(env)
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let url = format!("{}{}", self.base, path);
-        let resp = self.http.get(&url).send().await.with_context(|| format!("GET {url}"))?;
-        let status = resp.status();
-        let env: Envelope<T> = resp
-            .json()
-            .await
-            .with_context(|| format!("decoding response from {url} (HTTP {status})"))?;
-        if !env.success {
-            let e = env.error.unwrap_or(ApiError { code: status.to_string(), message: String::new() });
-            bail!("API error {}: {}", e.code, e.message);
-        }
-        env.data.ok_or_else(|| anyhow!("API returned success without data"))
+        let url = self.endpoint(path, &[])?;
+        self.get_envelope(url)
+            .await?
+            .data
+            .ok_or_else(|| anyhow!("API returned success without data"))
     }
 
     pub async fn status(&self) -> Result<BridgeStatus> {
         self.get("/api/v1/status").await
     }
 
-    pub async fn messages(
+    pub async fn messages_page(
         &self,
         status: Option<&str>,
         source: Option<&str>,
         dest: Option<&str>,
         limit: u32,
         offset: u32,
-    ) -> Result<Vec<BridgeMessage>> {
-        let mut path = format!("/api/v1/messages?limit={limit}&offset={offset}");
+    ) -> Result<MessagePage> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
         if let Some(s) = status {
-            path += &format!("&status={s}");
+            query.push(("status", s.to_string()));
         }
         if let Some(s) = source {
-            path += &format!("&source_chain={s}");
+            query.push(("source_chain", s.to_string()));
         }
         if let Some(d) = dest {
-            path += &format!("&destination_chain={d}");
+            query.push(("destination_chain", d.to_string()));
         }
-        self.get(&path).await
+        let url = self.endpoint("api/v1/messages", &query)?;
+        let envelope: Envelope<Vec<BridgeMessage>> = self.get_envelope(url).await?;
+        Ok(MessagePage {
+            items: envelope
+                .data
+                .ok_or_else(|| anyhow!("API returned success without message data"))?,
+            meta: envelope.meta.unwrap_or_default(),
+        })
     }
 
-    pub async fn relayed(
+    pub async fn messages_up_to(
+        &self,
+        status: Option<&str>,
+        source: Option<&str>,
+        dest: Option<&str>,
+        maximum: u32,
+    ) -> Result<Vec<BridgeMessage>> {
+        let mut messages = Vec::new();
+        let mut offset = 0u32;
+        while messages.len() < maximum as usize {
+            let limit = (maximum - messages.len() as u32).min(100);
+            let page = self
+                .messages_page(status, source, dest, limit, offset)
+                .await?;
+            let has_more = page.has_more(limit, offset);
+            let count = page.items.len();
+            messages.extend(page.items);
+            if count == 0 || !has_more {
+                break;
+            }
+            offset = offset.saturating_add(limit);
+        }
+        messages.truncate(maximum as usize);
+        Ok(messages)
+    }
+
+    pub async fn relayed_page(
         &self,
         source: Option<&str>,
         dest: Option<&str>,
         limit: u32,
         offset: u32,
-    ) -> Result<Vec<BridgeMessage>> {
-        let mut path = format!("/api/v1/relayed?limit={limit}&offset={offset}");
+    ) -> Result<MessagePage> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
         if let Some(s) = source {
-            path += &format!("&source_chain={s}");
+            query.push(("source_chain", s.to_string()));
         }
         if let Some(d) = dest {
-            path += &format!("&destination_chain={d}");
+            query.push(("destination_chain", d.to_string()));
         }
-        let mut msgs: Vec<BridgeMessage> = self.get(&path).await?;
+        let url = self.endpoint("api/v1/relayed", &query)?;
+        let envelope: Envelope<Vec<BridgeMessage>> = self.get_envelope(url).await?;
+        let mut msgs = envelope
+            .data
+            .ok_or_else(|| anyhow!("API returned success without relayed data"))?;
         for m in &mut msgs {
             m.relayed = true;
         }
-        Ok(msgs)
+        Ok(MessagePage {
+            items: msgs,
+            meta: envelope.meta.unwrap_or_default(),
+        })
+    }
+
+    pub async fn relayed_up_to(
+        &self,
+        source: Option<&str>,
+        dest: Option<&str>,
+        maximum: u32,
+    ) -> Result<Vec<BridgeMessage>> {
+        let mut messages = Vec::new();
+        let mut offset = 0u32;
+        while messages.len() < maximum as usize {
+            let limit = (maximum - messages.len() as u32).min(100);
+            let page = self.relayed_page(source, dest, limit, offset).await?;
+            let has_more = page.has_more(limit, offset);
+            let count = page.items.len();
+            messages.extend(page.items);
+            if count == 0 || !has_more {
+                break;
+            }
+            offset = offset.saturating_add(limit);
+        }
+        messages.truncate(maximum as usize);
+        Ok(messages)
     }
 
     /// Returns Ok(None) on 404 — normal right after a lock, before the
     /// watcher indexes it.
     pub async fn message(&self, tx_hash: &str) -> Result<Option<BridgeMessage>> {
-        let url = format!("{}/api/v1/messages/{}", self.base, tx_hash);
-        let resp = self.http.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+        validate_tracking_hash(tx_hash)?;
+        let url = self.endpoint(&format!("api/v1/messages/{tx_hash}"), &[])?;
+        let resp = self
+            .http
+            .get(url.clone())
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         let status = resp.status();
-        let raw: Value = resp
-            .json()
+        let body = resp
+            .bytes()
             .await
+            .with_context(|| format!("reading response from {url} (HTTP {status})"))?;
+        let raw: Value = serde_json::from_slice(&body)
             .with_context(|| format!("decoding response from {url} (HTTP {status})"))?;
-        if !raw.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-            bail!("API error: {}", raw.get("error").map(|e| e.to_string()).unwrap_or_default());
+        if !status.is_success() {
+            bail!("API request failed with HTTP {status}");
+        }
+        if !raw
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            bail!(
+                "API error: {}",
+                raw.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
         }
         let data = raw.get("data").cloned().unwrap_or(Value::Null);
-        let relayed = data.get("relayed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let relayed = data
+            .get("relayed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut msg: BridgeMessage = serde_json::from_value(data)?;
         msg.relayed = relayed;
         Ok(Some(msg))
@@ -289,14 +453,96 @@ impl ApiClient {
 
     /// The combined in-flight + completed view the webapp's pipeline and
     /// explorer are built on, sorted newest first.
-    pub async fn all_messages(&self, limit: u32) -> Result<Vec<BridgeMessage>> {
+    pub async fn all_messages_page(&self, limit: u32, offset: u32) -> Result<CombinedMessagePage> {
         let (inflight, relayed) = tokio::try_join!(
-            self.messages(None, None, None, limit, 0),
-            self.relayed(None, None, limit, 0)
+            self.messages_page(None, None, None, limit, offset),
+            self.relayed_page(None, None, limit, offset)
         )?;
-        let mut all = inflight;
-        all.extend(relayed);
-        all.sort_by(|a, b| b.timestamp().cmp(&a.timestamp()));
-        Ok(all)
+        let has_more = inflight.has_more(limit, offset) || relayed.has_more(limit, offset);
+        let mut all = deduplicate_messages(inflight.items, relayed.items);
+        all.sort_by_key(|message| std::cmp::Reverse(message.timestamp()));
+        Ok(CombinedMessagePage {
+            items: all,
+            has_more,
+        })
+    }
+
+    pub async fn all_messages(&self, limit: u32) -> Result<Vec<BridgeMessage>> {
+        Ok(self.all_messages_page(limit, 0).await?.items)
+    }
+}
+
+/// Relayed is authoritative when a row temporarily appears in both API
+/// endpoints during the watcher-to-relayer transition.
+pub(crate) fn deduplicate_messages(
+    inflight: Vec<BridgeMessage>,
+    relayed: Vec<BridgeMessage>,
+) -> Vec<BridgeMessage> {
+    let mut all = relayed;
+    let mut seen: HashSet<String> = all
+        .iter()
+        .filter(|message| !message.source_tx_hash.is_empty())
+        .map(|message| message.source_tx_hash.clone())
+        .collect();
+    all.extend(inflight.into_iter().filter(|message| {
+        message.source_tx_hash.is_empty() || seen.insert(message.source_tx_hash.clone())
+    }));
+    all
+}
+
+fn validate_tracking_hash(hash: &str) -> Result<()> {
+    if hash.len() != 66
+        || !hash.starts_with("0x")
+        || !hash[2..]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        bail!("tracking hash must be 0x followed by 64 hexadecimal characters");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        let api = ApiClient::new("https://example.test/prefix").unwrap();
+        let url = api
+            .endpoint(
+                "api/v1/messages",
+                &[("status", "verified&destination_chain=0".to_string())],
+            )
+            .unwrap();
+        assert_eq!(url.path(), "/prefix/api/v1/messages");
+        assert_eq!(
+            url.query_pairs().collect::<Vec<_>>(),
+            vec![("status".into(), "verified&destination_chain=0".into())]
+        );
+    }
+
+    #[test]
+    fn tracking_hash_shape_is_strict() {
+        assert!(validate_tracking_hash(&format!("0x{}", "a".repeat(64))).is_ok());
+        assert!(validate_tracking_hash(&format!("0X{}", "a".repeat(64))).is_err());
+        assert!(validate_tracking_hash("../status").is_err());
+        assert!(validate_tracking_hash(&format!("0x{}", "g".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn relayed_row_wins_during_endpoint_overlap() {
+        let inflight = BridgeMessage {
+            source_tx_hash: format!("0x{}", "a".repeat(64)),
+            status: Some("verified".into()),
+            ..serde_json::from_value(serde_json::json!({})).unwrap()
+        };
+        let mut relayed = inflight.clone();
+        relayed.relayed = true;
+        relayed.relay_tx_hash = Some(format!("0x{}", "b".repeat(64)));
+        let messages = deduplicate_messages(vec![inflight], vec![relayed]);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].relayed);
+        assert!(messages[0].relay_tx_hash.is_some());
     }
 }

@@ -21,13 +21,13 @@ use config::Config;
 #[derive(Parser)]
 #[command(
     name = "asi-bridge",
+    version,
     about = "CLI + TUI for the ASI cross-chain bridge",
     long_about = "Bridge ASI tokens between ASI Chain, Sepolia, Base Sepolia, FetchHub Dorado \
 and Cardano Preprod, and track transfers through the oracle pipeline.\n\n\
 Keys (only needed to send): ASI_BRIDGE_EVM_KEY (hex, EVM chains), \
 ASI_BRIDGE_ASI_KEY (hex, ASI Chain).\n\
-Endpoints: ASI_BRIDGE_API_URL, ASI_VALIDATOR_URL, ASI_OBSERVER_URL, ASI_BRIDGE_URI, \
-<CHAIN>_RPC_URL / _BRIDGE_ADDRESS / _TOKEN_ADDRESS override the built-in live-testnet defaults.\n\n\
+Signing-route endpoints and contract IDs must be configured explicitly; only the read-only API has a built-in default.\n\n\
 Run with no subcommand to open the TUI."
 )]
 struct Args {
@@ -60,6 +60,10 @@ enum Command {
         /// Skip the confirmation prompt
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Permit submission when a queryable destination's liquidity check
+        /// fails. Required together with --yes for unattended overrides.
+        #[arg(long)]
+        allow_unchecked_liquidity: bool,
     },
     /// Show one bridge transfer by its tracking hash (Locked event txHash)
     Tx {
@@ -84,10 +88,10 @@ enum Command {
         #[arg(long, short = 'n', default_value_t = 50)]
         limit: u32,
         /// Only completed (relayed) transfers
-        #[arg(long)]
+        #[arg(long, conflicts_with = "inflight")]
         relayed: bool,
         /// Only in-flight transfers
-        #[arg(long)]
+        #[arg(long, conflicts_with = "relayed")]
         inflight: bool,
     },
     /// Bridge pipeline counters from the API
@@ -104,21 +108,52 @@ enum Command {
     Liquidity,
     /// List supported chains and the active configuration
     Chains,
+    /// Validate endpoints, contracts, configuration sources, and send readiness
+    Doctor {
+        /// Emit a machine-readable report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let cfg = Config::load();
+    let cfg = Config::load()?;
     match args.command.unwrap_or(Command::Tui) {
         Command::Tui => tui::run(cfg).await,
-        Command::Bridge { from, to, amount, recipient, watch, yes } => {
-            cli::cmd_bridge(&cfg, &from, &to, &amount, recipient, watch, yes).await
+        Command::Bridge {
+            from,
+            to,
+            amount,
+            recipient,
+            watch,
+            yes,
+            allow_unchecked_liquidity,
+        } => {
+            cli::cmd_bridge(
+                &cfg,
+                cli::BridgeArgs {
+                    from: &from,
+                    to: &to,
+                    amount: &amount,
+                    recipient,
+                    watch,
+                    assume_yes: yes,
+                    allow_unchecked_liquidity,
+                },
+            )
+            .await
         }
         Command::Tx { hash, watch } => cli::cmd_tx(&cfg, &hash, watch).await,
-        Command::Txs { status, from, to, limit, relayed, inflight } => {
-            cli::cmd_txs(&cfg, status, from, to, limit, relayed, inflight).await
-        }
+        Command::Txs {
+            status,
+            from,
+            to,
+            limit,
+            relayed,
+            inflight,
+        } => cli::cmd_txs(&cfg, status, from, to, limit, relayed, inflight).await,
         Command::Status => cli::cmd_status(&cfg).await,
         Command::Balance { chain, address } => cli::cmd_balance(&cfg, &chain, address).await,
         Command::Liquidity => cli::cmd_liquidity(&cfg).await,
@@ -126,5 +161,6 @@ async fn main() -> Result<()> {
             cli::print_chains(&cfg);
             Ok(())
         }
+        Command::Doctor { json } => cli::cmd_doctor(&cfg, json).await,
     }
 }

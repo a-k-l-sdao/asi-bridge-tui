@@ -4,11 +4,13 @@
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
+};
 use ratatui::Frame;
 
 use crate::api::BridgeMessage;
-use crate::config::ChainKind;
+use crate::config::SettingSource;
 
 use super::{App, BridgeField, Tab, SORT_FIELDS, STATUS_FILTERS};
 
@@ -27,12 +29,16 @@ fn status_color(status: &str) -> Color {
 }
 
 fn short(s: &str, n: usize) -> String {
-    if s.len() <= n {
+    let characters: Vec<char> = s.chars().collect();
+    if characters.len() <= n {
         s.to_string()
     } else if n > 11 {
-        format!("{}…{}", &s[..n - 7], &s[s.len() - 6..])
+        let head: String = characters[..n - 7].iter().collect();
+        let tail: String = characters[characters.len() - 6..].iter().collect();
+        format!("{head}…{tail}")
     } else {
-        format!("{}…", &s[..n.saturating_sub(1)])
+        let head: String = characters[..n.saturating_sub(1)].iter().collect();
+        format!("{head}…")
     }
 }
 
@@ -68,6 +74,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     if app.detail.is_some() {
         draw_detail_popup(f, app);
+    } else if app.confirming {
+        draw_confirmation_popup(f, app);
     }
 }
 
@@ -95,32 +103,55 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .divider("│");
     f.render_widget(tabs, cols[0]);
 
-    let mut spans = vec![Span::styled("ASI BRIDGE ", Style::default().fg(ACCENT).bold())];
+    let mut spans = vec![Span::styled(
+        "ASI BRIDGE ",
+        Style::default().fg(ACCENT).bold(),
+    )];
     let s = &app.status;
     spans.push(Span::styled(
-        format!("in-flight {}  relayed {}  proofs {}", s.messages.total, s.relayed.total, s.proofs.total),
+        format!(
+            "in-flight {}  relayed {}  proofs {}  loaded {}",
+            s.messages.total,
+            s.relayed.total,
+            s.proofs.total,
+            app.messages.len()
+        ),
         Style::default().fg(Color::Gray),
     ));
     if let Some(err) = &app.api_error {
-        spans.push(Span::styled(format!("  API ERROR: {}", short(err, 40)), Style::default().fg(Color::Red)));
+        spans.push(Span::styled(
+            format!("  API ERROR: {}", short(err, 40)),
+            Style::default().fg(Color::Red),
+        ));
     } else if let Some(t) = app.last_refresh {
         spans.push(Span::styled(
-            format!("  updated {}", t.with_timezone(&chrono::Local).format("%H:%M:%S")),
+            format!(
+                "  updated {}",
+                t.with_timezone(&chrono::Local).format("%H:%M:%S")
+            ),
             Style::default().fg(DIM),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)).alignment(Alignment::Right), cols[1]);
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
+        cols[1],
+    );
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints = match app.tab {
-        Tab::Bridge => "↑/↓ field  ←/→ chain  space swap  enter next/submit  tab view  r refresh  q quit",
-        Tab::Pipeline => "←/→ column  ↑/↓ select  enter details  tab view  r refresh  q quit",
+    let hints = if app.confirming {
+        "y confirm and submit  n/esc cancel"
+    } else if app.force_quit_armed {
+        "transaction may already be submitted  Ctrl-C again forces exit"
+    } else {
+        match app.tab {
+        Tab::Bridge => "↑/↓ field  ←/→ chain  space swap  enter next/submit  tab view  r refresh  m more  q quit",
+        Tab::Pipeline => "←/→ column  ↑/↓ select  enter details  tab view  r refresh  m more  q quit",
         Tab::Explorer => {
             if app.search_mode {
                 "type to search  enter/esc done"
             } else {
-                "↑/↓ select  enter details  / search  f filter  s sort  o order  tab view  q quit"
+                "↑/↓ select  enter details  / search  f filter  s sort  o order  m more  tab view  q quit"
             }
         }
         Tab::Config => {
@@ -130,11 +161,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 "↑/↓ field  enter edit  s save  v show/hide keys  tab view  q quit"
             }
         }
+        }
     };
-    f.render_widget(
-        Paragraph::new(hints).style(Style::default().fg(DIM)),
-        area,
-    );
+    f.render_widget(Paragraph::new(hints).style(Style::default().fg(DIM)), area);
 }
 
 // --- Config view ---------------------------------------------------------
@@ -142,22 +171,39 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_config(f: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(5), Constraint::Length(4)])
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(5),
+            Constraint::Length(4),
+        ])
         .split(area);
     let path = crate::config::config_file_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "unavailable (HOME/XDG_CONFIG_HOME is not set)".to_string());
     f.render_widget(
         Paragraph::new(vec![
-            Line::from(vec![Span::styled("file       ", Style::default().fg(DIM)), Span::raw(path)]),
-            Line::from(Span::styled("Effective values are preloaded; environment variables override the file.", Style::default().fg(DIM))),
+            Line::from(vec![
+                Span::styled("file       ", Style::default().fg(DIM)),
+                Span::raw(path),
+            ]),
+            Line::from(Span::styled(
+                "Effective values are preloaded; environment variables override the file.",
+                Style::default().fg(DIM),
+            )),
         ])
-        .block(Block::default().borders(Borders::ALL).title(" Configuration ").border_style(Style::default().fg(ACCENT))),
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Configuration ")
+                .border_style(Style::default().fg(ACCENT)),
+        ),
         rows[0],
     );
 
     let visible = rows[1].height.saturating_sub(2) as usize;
-    let start = app.config_selected.saturating_sub(visible.saturating_sub(1));
+    let start = app
+        .config_selected
+        .saturating_sub(visible.saturating_sub(1));
     let items: Vec<ListItem> = app
         .config_items
         .iter()
@@ -167,7 +213,11 @@ fn draw_config(f: &mut Frame, app: &App, area: Rect) {
         .map(|(index, item)| {
             let selected = index == app.config_selected;
             let mut value = if item.secret && !app.config_show_secrets {
-                if item.value.is_empty() { "(not set)".to_string() } else { "••••••••••••••••".to_string() }
+                if item.value.is_empty() {
+                    "(not set)".to_string()
+                } else {
+                    "••••••••••••••••".to_string()
+                }
             } else if item.value.is_empty() {
                 "(not set)".to_string()
             } else {
@@ -176,26 +226,70 @@ fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             if selected && app.config_editing {
                 value.push('▏');
             }
-            let style = if selected { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
+            let style = if selected {
+                Style::default().fg(Color::Black).bg(ACCENT)
+            } else {
+                Style::default()
+            };
+            let source_style = if selected {
+                style
+            } else if item.source == SettingSource::Environment {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(DIM)
+            };
+            let dirty = if item.dirty { "*" } else { " " };
+            let read_only = if item.source == SettingSource::Environment {
+                " lock"
+            } else {
+                ""
+            };
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {:<19}", item.label), style),
-                Span::styled(format!(" {:<34}", item.key), if selected { style } else { Style::default().fg(DIM) }),
+                Span::styled(format!("{dirty}{:<19}", item.label), style),
+                Span::styled(
+                    format!(" {:<34}", item.key),
+                    if selected {
+                        style
+                    } else {
+                        Style::default().fg(DIM)
+                    },
+                ),
+                Span::styled(
+                    format!(" [{:<7}{read_only}]", item.source.as_str()),
+                    source_style,
+                ),
                 Span::styled(format!(" {value}"), style),
             ]))
         })
         .collect();
     f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(" Values ").border_style(Style::default().fg(DIM))),
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Values ")
+                .border_style(Style::default().fg(DIM)),
+        ),
         rows[1],
     );
 
     let message = app.config_message.as_deref().unwrap_or(
-        "Enter edits a value. Press s to write config.env; the receiving address updates the Bridge pane immediately.",
+        "* marks unsaved changes. Environment values are read-only. Press s to save and reload immediately.",
     );
-    let color = if message.starts_with("save failed") { Color::Red } else { Color::Gray };
+    let color = if message.starts_with("save failed") {
+        Color::Red
+    } else {
+        Color::Gray
+    };
     f.render_widget(
-        Paragraph::new(message).style(Style::default().fg(color)).wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title(" Status ").border_style(Style::default().fg(DIM))),
+        Paragraph::new(message)
+            .style(Style::default().fg(color))
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Status ")
+                    .border_style(Style::default().fg(DIM)),
+            ),
         rows[2],
     );
 }
@@ -235,25 +329,44 @@ fn draw_bridge(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(format!(
             "{}{}",
             app.amount,
-            if app.field == BridgeField::Amount { "▏" } else { "" }
+            if app.field == BridgeField::Amount {
+                "▏"
+            } else {
+                ""
+            }
         ))
     };
     f.render_widget(
-        Paragraph::new(Line::from(vec![amount_text, Span::styled("  ASI", Style::default().fg(Color::Gray))]))
-            .block(Block::default().borders(Borders::ALL).title(" Amount ").border_style(focused(BridgeField::Amount))),
+        Paragraph::new(Line::from(vec![
+            amount_text,
+            Span::styled("  ASI", Style::default().fg(Color::Gray)),
+        ]))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Amount ")
+                .border_style(focused(BridgeField::Amount)),
+        ),
         right[0],
     );
 
     let rec_text = format!(
         "{}{}",
         app.recipient,
-        if app.field == BridgeField::Recipient { "▏" } else { "" }
+        if app.field == BridgeField::Recipient {
+            "▏"
+        } else {
+            ""
+        }
     );
     f.render_widget(
         Paragraph::new(rec_text).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" Recipient on {} ", app.cfg.chains[app.dst_idx].label))
+                .title(format!(
+                    " Recipient on {} ",
+                    app.cfg.chains[app.dst_idx].label
+                ))
                 .border_style(focused(BridgeField::Recipient)),
         ),
         right[1],
@@ -261,10 +374,16 @@ fn draw_bridge(f: &mut Frame, app: &App, area: Rect) {
 
     let src = &app.cfg.chains[app.src_idx];
     let dst = &app.cfg.chains[app.dst_idx];
-    let key_ready = match src.kind {
-        ChainKind::Evm => app.cfg.evm_key().is_some(),
-        ChainKind::Asi => app.cfg.asi_key().is_some(),
-        _ => false,
+    let amount_or_error = |value: &Option<String>, suffix: String, fallback: String| match value {
+        Some(value)
+            if value
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '.') =>
+        {
+            format!("{value}{suffix}")
+        }
+        Some(error) => error.clone(),
+        None => fallback,
     };
     let mut info = vec![
         Line::from(vec![
@@ -275,28 +394,32 @@ fn draw_bridge(f: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("balance   ", Style::default().fg(DIM)),
-            Span::raw(match &app.src_balance {
-                Some(b) => format!("{b} ASI on {}", src.label),
-                None => format!("n/a on {}", src.label),
-            }),
+            Span::raw(amount_or_error(
+                &app.src_balance,
+                format!(" ASI on {}", src.label),
+                format!("n/a on {}", src.label),
+            )),
         ]),
         Line::from(vec![
             Span::styled("liquidity ", Style::default().fg(DIM)),
-            Span::raw(match &app.dest_liq {
-                Some(l) => format!("{l} ASI locked on {} (max receivable)", dst.label),
-                None => format!("unknown on {}", dst.label),
-            }),
+            Span::raw(amount_or_error(
+                &app.dest_liq,
+                format!(" ASI locked on {} (max receivable)", dst.label),
+                format!("unknown on {}", dst.label),
+            )),
         ]),
     ];
     if !src.can_send {
         info.push(Line::from(Span::styled(
-            format!("⚠ sending from {} requires the webapp (wallet extension)", src.label),
+            format!(
+                "⚠ sending from {} requires the webapp (wallet extension)",
+                src.label
+            ),
             Style::default().fg(Color::Yellow),
         )));
-    } else if !key_ready {
-        let var = if src.kind == ChainKind::Evm { "ASI_BRIDGE_EVM_KEY" } else { "ASI_BRIDGE_ASI_KEY" };
+    } else if let Err(error) = crate::bridge_op::validate_source_config(&app.cfg, src) {
         info.push(Line::from(Span::styled(
-            format!("⚠ set {var} to sign from {}", src.label),
+            format!("⚠ {}", short(&error.to_string(), 90)),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -307,7 +430,12 @@ fn draw_bridge(f: &mut Frame, app: &App, area: Rect) {
         ]));
     }
     f.render_widget(
-        Paragraph::new(info).block(Block::default().borders(Borders::ALL).title(" Route ").border_style(Style::default().fg(DIM))),
+        Paragraph::new(info).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Route ")
+                .border_style(Style::default().fg(DIM)),
+        ),
         right[2],
     );
 
@@ -329,7 +457,11 @@ fn draw_bridge(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(submit_label)
             .alignment(Alignment::Center)
             .style(submit_style)
-            .block(Block::default().borders(Borders::ALL).border_style(focused(BridgeField::Submit))),
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(focused(BridgeField::Submit)),
+            ),
         right[3],
     );
 
@@ -352,7 +484,12 @@ fn draw_bridge(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(" Log ").border_style(Style::default().fg(DIM))),
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Log ")
+                .border_style(Style::default().fg(DIM)),
+        ),
         right[4],
     );
 }
@@ -365,7 +502,10 @@ fn draw_chain_list(f: &mut Frame, app: &App, area: Rect) {
         let marker = if is_src {
             Span::styled(" SRC ", Style::default().fg(Color::Black).bg(ACCENT).bold())
         } else if is_dst {
-            Span::styled(" DST ", Style::default().fg(Color::Black).bg(Color::Magenta).bold())
+            Span::styled(
+                " DST ",
+                Style::default().fg(Color::Black).bg(Color::Magenta).bold(),
+            )
         } else {
             Span::raw("     ")
         };
@@ -394,7 +534,12 @@ fn draw_chain_list(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(DIM)
     };
     f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(title).border_style(border)),
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(border),
+        ),
         area,
     );
 }
@@ -410,7 +555,10 @@ fn draw_pipeline(f: &mut Frame, app: &App, area: Rect) {
         .constraints(if failed.is_empty() {
             vec![Constraint::Min(5)]
         } else {
-            vec![Constraint::Min(5), Constraint::Length((failed.len().min(4) + 2) as u16)]
+            vec![
+                Constraint::Min(5),
+                Constraint::Length((failed.len().min(4) + 2) as u16),
+            ]
         })
         .split(area);
 
@@ -422,18 +570,28 @@ fn draw_pipeline(f: &mut Frame, app: &App, area: Rect) {
     let cols = app.pipeline_columns();
     for (i, col_msgs) in cols.iter().enumerate() {
         let selected_col = app.pipe_col == i;
-        let border = if selected_col { Style::default().fg(ACCENT) } else { Style::default().fg(DIM) };
+        let border = if selected_col {
+            Style::default().fg(ACCENT)
+        } else {
+            Style::default().fg(DIM)
+        };
         let title = Line::from(vec![
             Span::styled(
                 format!(" {} ", PIPE_TITLES[i]),
-                Style::default().fg(status_color(PIPE_TITLES[i].to_lowercase().as_str())).bold(),
+                Style::default()
+                    .fg(status_color(PIPE_TITLES[i].to_lowercase().as_str()))
+                    .bold(),
             ),
             Span::styled(format!("({}) ", col_msgs.len()), Style::default().fg(DIM)),
         ]);
         // each card is 3 lines
         let card_h = 3usize;
         let visible = (cols_area[i].height.saturating_sub(2) as usize / card_h).max(1);
-        let sel = if selected_col { app.pipe_sel.min(col_msgs.len().saturating_sub(1)) } else { 0 };
+        let sel = if selected_col {
+            app.pipe_sel.min(col_msgs.len().saturating_sub(1))
+        } else {
+            0
+        };
         let start = sel.saturating_sub(visible.saturating_sub(1));
         let items: Vec<ListItem> = col_msgs
             .iter()
@@ -443,7 +601,12 @@ fn draw_pipeline(f: &mut Frame, app: &App, area: Rect) {
             .map(|(j, m)| pipeline_card(app, m, selected_col && j == sel))
             .collect();
         f.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(title).border_style(border)),
+            List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .border_style(border),
+            ),
             cols_area[i],
         );
     }
@@ -455,7 +618,10 @@ fn draw_pipeline(f: &mut Frame, app: &App, area: Rect) {
             .map(|m| {
                 let err = m.last_error.clone().unwrap_or_default();
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{} ", m.effective_status()), Style::default().fg(Color::Red).bold()),
+                    Span::styled(
+                        format!("{} ", m.effective_status()),
+                        Style::default().fg(Color::Red).bold(),
+                    ),
                     Span::raw(format!(
                         "{} → {}  {}  ",
                         app.cfg.chain_name(&m.source_chain),
@@ -491,19 +657,35 @@ fn pipeline_card<'a>(app: &App, m: &BridgeMessage, selected: bool) -> ListItem<'
         .unwrap_or_default();
     let time = m
         .timestamp()
-        .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_default();
-    let retries = if m.retry_count > 0 { format!("  ↻{}", m.retry_count) } else { String::new() };
+    let retries = if m.retry_count > 0 {
+        format!("  ↻{}", m.retry_count)
+    } else {
+        String::new()
+    };
     let lines = vec![
         Line::from(vec![
             Span::styled(
-                format!("{} → {}", app.cfg.chain_name(&m.source_chain), app.cfg.chain_name(&m.destination_chain)),
+                format!(
+                    "{} → {}",
+                    app.cfg.chain_name(&m.source_chain),
+                    app.cfg.chain_name(&m.destination_chain)
+                ),
                 base.fg(Color::White).bold(),
             ),
             Span::styled(format!("  {}", m.amount_display(&app.cfg)), base.fg(ACCENT)),
         ]),
         Line::from(Span::styled(
-            format!("tx {}  to {}", short(m.display_src_tx(), 16), short(m.recipient(), 14)),
+            format!(
+                "tx {}  to {}",
+                short(m.display_src_tx(), 16),
+                short(m.recipient(), 14)
+            ),
             base.fg(Color::Gray),
         )),
         Line::from(Span::styled(format!("{time}{dur}{retries}"), base.fg(DIM))),
@@ -523,19 +705,44 @@ fn draw_explorer(f: &mut Frame, app: &mut App, area: Rect) {
     let mut bar = vec![
         Span::styled("search: ", Style::default().fg(DIM)),
         Span::styled(
-            if app.search.is_empty() && !app.search_mode { "(press /)".into() } else { format!("{}{}", app.search, if app.search_mode { "▏" } else { "" }) },
-            if app.search_mode { Style::default().fg(ACCENT) } else { Style::default().fg(Color::Gray) },
+            if app.search.is_empty() && !app.search_mode {
+                "(press /)".into()
+            } else {
+                format!("{}{}", app.search, if app.search_mode { "▏" } else { "" })
+            },
+            if app.search_mode {
+                Style::default().fg(ACCENT)
+            } else {
+                Style::default().fg(Color::Gray)
+            },
         ),
         Span::styled("   status: ", Style::default().fg(DIM)),
-        Span::styled(STATUS_FILTERS[app.status_filter], Style::default().fg(status_color(STATUS_FILTERS[app.status_filter]))),
+        Span::styled(
+            STATUS_FILTERS[app.status_filter],
+            Style::default().fg(status_color(STATUS_FILTERS[app.status_filter])),
+        ),
         Span::styled("   sort: ", Style::default().fg(DIM)),
         Span::styled(
-            format!("{} {}", SORT_FIELDS[app.sort_field], if app.sort_desc { "↓" } else { "↑" }),
+            format!(
+                "{} {}",
+                SORT_FIELDS[app.sort_field],
+                if app.sort_desc { "↓" } else { "↑" }
+            ),
             Style::default().fg(Color::Gray),
         ),
     ];
     let total = app.explorer_rows().len();
-    bar.push(Span::styled(format!("   {total} rows"), Style::default().fg(DIM)));
+    let load_state = if app.loading_more {
+        "loading…"
+    } else if app.all_loaded {
+        "all loaded"
+    } else {
+        "m: more"
+    };
+    bar.push(Span::styled(
+        format!("   {total} rows ({load_state})"),
+        Style::default().fg(DIM),
+    ));
     f.render_widget(Paragraph::new(Line::from(bar)), rows_layout[0]);
 
     let msgs = app.explorer_rows();
@@ -544,7 +751,11 @@ fn draw_explorer(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|m| {
             let time = m
                 .timestamp()
-                .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string())
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%m-%d %H:%M:%S")
+                        .to_string()
+                })
                 .unwrap_or_default();
             let dur = m
                 .relay_duration()
@@ -559,15 +770,27 @@ fn draw_explorer(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(short(m.display_src_tx(), 18)),
                 Cell::from(m.block_number()),
                 Cell::from(m.amount_display(&app.cfg)),
-                Cell::from(Span::styled(status.clone(), Style::default().fg(status_color(&status)))),
+                Cell::from(Span::styled(
+                    status.clone(),
+                    Style::default().fg(status_color(&status)),
+                )),
                 Cell::from(short(m.recipient(), 18)),
             ])
         })
         .collect();
 
-    let header = Row::new(vec!["Time", "Source", "Dest", "TX Hash", "Block", "Amount", "Status", "Recipient"])
-        .style(Style::default().fg(ACCENT).bold())
-        .bottom_margin(0);
+    let header = Row::new(vec![
+        "Time",
+        "Source",
+        "Dest",
+        "TX Hash",
+        "Block",
+        "Amount",
+        "Status",
+        "Recipient",
+    ])
+    .style(Style::default().fg(ACCENT).bold())
+    .bottom_margin(0);
     let table = Table::new(
         rows,
         [
@@ -582,14 +805,70 @@ fn draw_explorer(f: &mut Frame, app: &mut App, area: Rect) {
         ],
     )
     .header(header)
-    .row_highlight_style(Style::default().bg(Color::Rgb(30, 45, 55)).add_modifier(Modifier::BOLD))
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Rgb(30, 45, 55))
+            .add_modifier(Modifier::BOLD),
+    )
     .highlight_symbol("▶ ")
-    .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(DIM)));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(DIM)),
+    );
 
-    if app.table_state.selected().is_none() && !msgs.is_empty() {
-        app.table_state.select(Some(0));
+    match (app.table_state.selected(), msgs.len()) {
+        (_, 0) => app.table_state.select(None),
+        (None, _) => app.table_state.select(Some(0)),
+        (Some(selected), len) if selected >= len => app.table_state.select(Some(len - 1)),
+        _ => {}
     }
     f.render_stateful_widget(table, rows_layout[1], &mut app.table_state);
+}
+
+fn draw_confirmation_popup(f: &mut Frame, app: &App) {
+    let area = centered_rect(72, 42, f.area());
+    f.render_widget(Clear, area);
+    let source = &app.cfg.chains[app.src_idx];
+    let destination = &app.cfg.chains[app.dst_idx];
+    let lines = vec![
+        Line::from(Span::styled(
+            "Review the irreversible on-chain transaction before signing.",
+            Style::default().fg(Color::Yellow).bold(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("amount     ", Style::default().fg(DIM)),
+            Span::styled(
+                format!("{} ASI", app.amount.trim()),
+                Style::default().fg(ACCENT).bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("route      ", Style::default().fg(DIM)),
+            Span::raw(format!("{} → {}", source.label, destination.label)),
+        ]),
+        Line::from(vec![
+            Span::styled("recipient  ", Style::default().fg(DIM)),
+            Span::raw(app.recipient.trim()),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("y", Style::default().fg(Color::Green).bold()),
+            Span::raw(" confirm and submit    "),
+            Span::styled("n / esc", Style::default().fg(Color::Red).bold()),
+            Span::raw(" cancel"),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Confirm bridge transaction ")
+                .border_style(Style::default().fg(Color::Yellow)),
+        ),
+        area,
+    );
 }
 
 // --- Detail popup ----------------------------------------------------------
@@ -610,7 +889,11 @@ fn draw_detail_popup(f: &mut Frame, app: &App) {
         field("status", status.clone(), status_color(&status)),
         field(
             "route",
-            format!("{} → {}", app.cfg.chain_name(&m.source_chain), app.cfg.chain_name(&m.destination_chain)),
+            format!(
+                "{} → {}",
+                app.cfg.chain_name(&m.source_chain),
+                app.cfg.chain_name(&m.destination_chain)
+            ),
             Color::White,
         ),
         field("amount", m.amount_display(&app.cfg), ACCENT),
@@ -650,7 +933,11 @@ fn draw_detail_popup(f: &mut Frame, app: &App) {
         lines.push(field("last error", e.clone(), Color::Red));
     }
     if let Some(t) = m.timestamp() {
-        lines.push(field("detected", t.format("%Y-%m-%d %H:%M:%S UTC").to_string(), Color::Gray));
+        lines.push(field(
+            "detected",
+            t.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            Color::Gray,
+        ));
     }
     if m.relayed {
         if let Some(d) = m.relay_duration() {
